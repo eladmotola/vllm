@@ -780,6 +780,14 @@ class OffloadingWorker(ABC):
         """Whether this worker can take transfers."""
         return True
 
+    def checkpoint_prepare(self) -> None:
+        """Prepare worker state before a process checkpoint."""
+        return
+
+    def checkpoint_restore(self) -> None:
+        """Restore worker state after a process checkpoint."""
+        return
+
     def shutdown(self) -> None:
         return
 

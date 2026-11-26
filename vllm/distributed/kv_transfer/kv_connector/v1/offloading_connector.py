@@ -108,6 +108,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         if self.connector_scheduler is not None:
             self.connector_scheduler.shutdown()
 
+    def checkpoint_prepare(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        if self.connector_worker is not None:
+            self.connector_worker.checkpoint_restore()
+
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)

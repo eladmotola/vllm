@@ -893,12 +893,20 @@ class CPUOffloadingWorker(OffloadingWorker):
 
             cpu_tensors.append(cpu_tensor)
 
+        self._cpu_tensors = cpu_tensors
+        self._blocks_per_chunk = blocks_per_chunk
+        self._layer_refs_per_group = kv_caches.group_data_refs
+        self._canonical_layout = canonical_layout
+
+        self._init_handlers(host_memory_is_pinned)
+
+    def _init_handlers(self, host_memory_is_pinned: bool) -> None:
         make_handler = functools.partial(
             SingleDirectionOffloadingHandler,
-            cpu_tensors=cpu_tensors,
-            blocks_per_chunk=blocks_per_chunk,
-            layer_refs_per_group=kv_caches.group_data_refs,
-            canonical_layout=canonical_layout,
+            cpu_tensors=list(self._cpu_tensors),
+            blocks_per_chunk=self._blocks_per_chunk,
+            layer_refs_per_group=self._layer_refs_per_group,
+            canonical_layout=self._canonical_layout,
             host_memory_is_pinned=host_memory_is_pinned,
         )
         self._store_handler = make_handler(gpu_to_cpu=True)
@@ -986,11 +994,13 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._load_handler.wait(job_ids)
         self._expedited_load_handler.wait(job_ids)
 
-    def shutdown(self) -> None:
-        # The region must outlive the setup thread that touches it.
+    def _stop_setup_thread(self) -> None:
         if self._setup_thread is not None:
             self._setup_stop.set()
             self._setup_thread.join()
+            self._setup_thread = None
+
+    def _shutdown_handlers(self) -> bool:
         handler_failed = False
         try:
             self._store_handler.shutdown()
@@ -1004,6 +1014,42 @@ class CPUOffloadingWorker(OffloadingWorker):
             except Exception:
                 logger.exception("Failed to shut down load offloading handler")
                 handler_failed = True
+        return handler_failed
+
+    def checkpoint_prepare(self) -> None:
+        self._stop_setup_thread()
+        self._setup_stop.clear()
+        self._ready.clear()
+        handler_failed = self._shutdown_handlers()
+        if self._mmap_region is not None:
+            if handler_failed:
+                try:
+                    torch.accelerator.synchronize()
+                except Exception:
+                    logger.warning(
+                        "Device sync before mmap checkpoint_prepare failed; "
+                        "proceeding anyway",
+                        exc_info=True,
+                    )
+            self._mmap_region.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        if self._mmap_region is not None:
+            self._mmap_region.checkpoint_restore(shard=self._prefault_shard)
+            if self._pin_memory:
+                pin_mmap_region(
+                    self._mmap_region, worker_slot_only=self._worker_slot_only
+                )
+            host_memory_is_pinned = self._pin_memory and self._mmap_region.is_pinned
+        else:
+            host_memory_is_pinned = self._pin_memory
+        self._init_handlers(host_memory_is_pinned)
+        self._ready.set()
+
+    def shutdown(self) -> None:
+        # The region must outlive the setup thread that touches it.
+        self._stop_setup_thread()
+        handler_failed = self._shutdown_handlers()
 
         if self._mmap_region is not None:
             if handler_failed:

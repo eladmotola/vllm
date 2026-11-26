@@ -513,7 +513,8 @@ class SharedOffloadRegion:
         )
         return memoryview(np_arr)
 
-    def cleanup(self) -> None:
+    def unpin(self) -> None:
+        """Unregister any host-pinned memory for this region."""
         if self.is_pinned and self._base is not None:
             base_ptr = self._base.data_ptr()
             addresses = self.pinned_addresses or [base_ptr]
@@ -521,6 +522,20 @@ class SharedOffloadRegion:
                 host_unregister(address)
             self.pinned_addresses.clear()
             self.is_pinned = False
+
+    def checkpoint_prepare(self) -> None:
+        """Unpin host memory before a process checkpoint."""
+        self.unpin()
+
+    def checkpoint_restore(self, shard: tuple[int, int] | None = None) -> None:
+        """Re-fault mmap pages after a process checkpoint restore."""
+        if self.mmap_obj is None:
+            return
+        for offset, length in self.prefault_ranges(shard):
+            self.prefault(offset, length)
+
+    def cleanup(self) -> None:
+        self.unpin()
         # Release views before _base: each view holds a _base reference and a
         # direct StorageImpl reference.  Freeing views first lets both refcounts
         # drop so the storage (which holds the mmap_obj buffer export) is freed

@@ -1781,3 +1781,34 @@ def test_barrier_release_failure_keeps_original_error(iid, monkeypatch, failure_
 
     assert barrier.call_count == (2 if failure_phase == "population" else 1)
     assert not os.path.exists(f"/dev/shm/vllm_offload_{iid}.mmap")
+
+
+def test_checkpoint_prepare_unpins_and_restore_prefaults(monkeypatch) -> None:
+    """checkpoint_prepare unpins host memory and checkpoint_restore re-faults."""
+    import torch
+
+    region = SharedOffloadRegion.__new__(SharedOffloadRegion)
+    region.is_pinned = True
+    region.pinned_addresses = [100, 200]
+    region._base = torch.zeros(16, dtype=torch.int8)
+    region.mmap_obj = MagicMock()
+    region.rank = None
+    region.total_size_bytes = 4096
+    region.page_size = PAGE_SIZE
+
+    unregistered: list[int] = []
+    monkeypatch.setattr(
+        region_module, "host_unregister", lambda addr: unregistered.append(addr)
+    )
+
+    region.checkpoint_prepare()
+    assert unregistered == [200, 100]
+    assert region.pinned_addresses == []
+    assert region.is_pinned is False
+
+    prefaulted: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        region, "prefault", lambda offset, length: prefaulted.append((offset, length))
+    )
+    region.checkpoint_restore()
+    assert prefaulted == [(0, 4096)]

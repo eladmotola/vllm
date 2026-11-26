@@ -113,6 +113,73 @@ def test_worker_shutdown_releases_region_and_runs_both_handlers() -> None:
     assert worker._mmap_region is None
 
 
+def test_worker_checkpoint_prepare_and_restore(monkeypatch: pytest.MonkeyPatch) -> None:
+    """checkpoint_prepare drains handlers and unpins; checkpoint_restore re-faults,
+    re-pins, and rebuilds handlers."""
+    import threading
+
+    worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
+    worker._setup_stop = threading.Event()
+    worker._ready = threading.Event()
+    worker._ready.set()
+    worker._pin_memory = True
+    worker._worker_slot_only = False
+    worker._prefault_shard = (0, 2)
+    worker._cpu_tensors = [torch.zeros((2, 16), dtype=torch.int8)]
+    worker._blocks_per_chunk = 1
+    worker._layer_refs_per_group = []
+    worker._canonical_layout = False
+
+    calls: list[str] = []
+    store_handler = MagicMock()
+    load_handler = MagicMock()
+    expedited_load_handler = MagicMock()
+    store_handler.shutdown.side_effect = lambda: calls.append("store_shutdown")
+    load_handler.shutdown.side_effect = lambda: calls.append("load_shutdown")
+    expedited_load_handler.shutdown.side_effect = lambda: calls.append(
+        "expedited_shutdown"
+    )
+    worker._store_handler = store_handler
+    worker._load_handler = load_handler
+    worker._expedited_load_handler = expedited_load_handler
+
+    mmap_region = MagicMock()
+    mmap_region.is_pinned = True
+    mmap_region.checkpoint_prepare.side_effect = lambda: calls.append("region_prepare")
+    mmap_region.checkpoint_restore.side_effect = lambda shard=None: calls.append(
+        f"region_restore:{shard}"
+    )
+    worker._mmap_region = mmap_region
+
+    monkeypatch.setattr(
+        gpu_worker,
+        "pin_mmap_region",
+        lambda region, worker_slot_only=False: calls.append(
+            f"pin:{worker_slot_only}"
+        ),
+    )
+    init_calls: list[bool] = []
+    monkeypatch.setattr(
+        worker,
+        "_init_handlers",
+        lambda host_memory_is_pinned: init_calls.append(host_memory_is_pinned),
+    )
+
+    worker.checkpoint_prepare()
+    assert not worker.is_ready()
+    assert calls == [
+        "store_shutdown",
+        "load_shutdown",
+        "expedited_shutdown",
+        "region_prepare",
+    ]
+
+    worker.checkpoint_restore()
+    assert worker.is_ready()
+    assert calls[4:] == ["region_restore:(0, 2)", "pin:False"]
+    assert init_calls == [True]
+
+
 @pytest.mark.parametrize("failing_handler", ["store", "load"])
 def test_worker_logs_handler_error_and_cleans_region(
     caplog_vllm, monkeypatch: pytest.MonkeyPatch, failing_handler

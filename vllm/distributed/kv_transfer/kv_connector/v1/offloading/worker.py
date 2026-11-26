@@ -368,10 +368,22 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         return meta
 
-    def shutdown(self) -> None:
+    def _reset_job_state(self) -> None:
         self._unsubmitted_store_jobs.clear()
         self._load_jobs.clear()
         self._failed_recving.clear()
         self._connector_worker_meta = OffloadingWorkerMetadata()
+
+    def checkpoint_prepare(self) -> None:
+        self._reset_job_state()
+        if self.worker is not None:
+            self.worker.checkpoint_prepare()
+
+    def checkpoint_restore(self) -> None:
+        if self.worker is not None:
+            self.worker.checkpoint_restore()
+
+    def shutdown(self) -> None:
+        self._reset_job_state()
         if self.worker is not None:
             self.worker.shutdown()

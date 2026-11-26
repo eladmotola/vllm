@@ -24,6 +24,7 @@ def executor():
     obj._checkpoint_active = False
     obj._use_nccl_suspend = False
     obj._checkpoint_flashinfer = False
+    obj._checkpoint_kv_offload = False
     obj.is_failed = False
     obj.sleeping_tags = set()
     obj.failure_callback = None
@@ -314,6 +315,61 @@ def test_flashinfer_hooks_wrap_driver_checkpoint_once(executor):
     ]
 
 
+def test_offloading_connector_checkpoint_hooks_wrap_driver_checkpoint(
+    executor, monkeypatch
+):
+    obj, calls = executor
+    obj._checkpoint_kv_offload = True
+    with patch.object(
+        obj, "collective_rpc", side_effect=lambda method, **kw: calls.append((method,))
+    ):
+        obj.sleep()
+        obj.wake_up()
+    assert calls == [
+        ("sleep", 1),
+        ("checkpoint_prepare",),
+        ("checkpoint", [11, 22]),
+        ("restore",),
+        ("checkpoint_restore",),
+        ("wake", None),
+    ]
+
+    monkeypatch.setattr("vllm.platforms.current_platform.is_cuda", lambda: True)
+    monkeypatch.setattr("sys.platform", "linux")
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(mode=0, pass_config=None),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            world_size=1,
+            nnodes=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
+            enable_expert_parallel=False,
+            worker_cls="vllm.v1.worker.gpu_worker.Worker",
+        ),
+        model_config=SimpleNamespace(
+            enable_sleep_mode=True,
+            enable_nccl_comm_suspend=False,
+            sleep_mode_backend="cumem",
+        ),
+        weight_transfer_config=None,
+        kv_transfer_config=SimpleNamespace(
+            kv_connector="OffloadingConnector",
+            kv_connector_module_path=None,
+        ),
+        ec_transfer_config=None,
+    )
+    with (
+        patch.object(MultiprocExecutor, "__init__", return_value=None),
+        patch.object(MultiprocExecutor, "shutdown"),
+    ):
+        ck_exec = CUDACheckpointExecutor(config)
+        assert ck_exec._checkpoint_kv_offload is True
+        ck_exec.shutdown()
+
+
 def test_sleep_worker_rpc_has_deadline(executor):
     obj, _ = executor
     with patch.object(MultiprocExecutor, "collective_rpc", return_value=[]) as rpc:
@@ -367,6 +423,14 @@ def test_kv_first_partial_wake_then_sleep_preserves_parent_noop(executor):
         ("parallel_config", "worker_cls", "custom.Worker"),
         ("model_config", "sleep_mode_backend", "custom"),
         (None, "weight_transfer_config", object()),
+        (None, "ec_transfer_config", object()),
+        (
+            None,
+            "kv_transfer_config",
+            SimpleNamespace(
+                kv_connector="NixlConnector", kv_connector_module_path=None
+            ),
+        ),
         ("platform", "is_cuda", False),
         ("platform", "linux", False),
     ],

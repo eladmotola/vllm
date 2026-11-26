@@ -19,6 +19,14 @@ from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
 logger = init_logger(__name__)
 
+_OFFLOADING_CONNECTOR_MODULE = (
+    "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector"
+)
+_ALLOWED_KV_CONNECTORS = (
+    "OffloadingConnector",
+    f"{_OFFLOADING_CONNECTOR_MODULE}.OffloadingConnector",
+)
+
 
 def _serialized(method):
     @wraps(method)
@@ -90,11 +98,17 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             or parallel.world_size != parallel.tensor_parallel_size
         ):
             raise ValueError("CUDA checkpoint requires single-node tensor parallelism")
-        if (
-            vllm_config.kv_transfer_config
-            or vllm_config.ec_transfer_config
-            or vllm_config.weight_transfer_config
+        kv_transfer_config = vllm_config.kv_transfer_config
+        self._checkpoint_kv_offload = kv_transfer_config is not None
+        if kv_transfer_config is not None and (
+            kv_transfer_config.kv_connector not in _ALLOWED_KV_CONNECTORS
+            or kv_transfer_config.kv_connector_module_path
+            not in (None, _OFFLOADING_CONNECTOR_MODULE)
         ):
+            raise ValueError(
+                "CUDA checkpoint only supports OffloadingConnector for KV transfer"
+            )
+        if vllm_config.ec_transfer_config or vllm_config.weight_transfer_config:
             raise ValueError(
                 "CUDA checkpoint does not support external cache or weight transfer"
             )
@@ -259,7 +273,7 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             super().sleep(level)
             if self._use_nccl_suspend:
                 self.collective_rpc(_validate_nccl_checkpoint, args=(True,), timeout=30)
-            if self._checkpoint_flashinfer:
+            if self._checkpoint_flashinfer or self._checkpoint_kv_offload:
                 self.collective_rpc("checkpoint_prepare", timeout=120)
             self._checkpoint.suspend([w.proc.pid for w in self.workers])
             self._checkpoint_active = True
@@ -277,7 +291,7 @@ class CUDACheckpointExecutor(MultiprocExecutor):
             if self._checkpoint_active:
                 cast(CudaProcessCheckpoint, self._checkpoint).resume()
                 self._checkpoint_active = False
-                if self._checkpoint_flashinfer:
+                if self._checkpoint_flashinfer or self._checkpoint_kv_offload:
                     self.collective_rpc("checkpoint_restore", timeout=120)
             super().wake_up(tags)
             if self._use_nccl_suspend:
